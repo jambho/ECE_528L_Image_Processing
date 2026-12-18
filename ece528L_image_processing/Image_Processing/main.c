@@ -12,10 +12,20 @@
  *  1. Character test (main2 in ST7735TestMain.c): characters in different sizes and colors
  *  2. Graphics test (main8 in ST7735TestMain.c): plots a cubic and a linear function
  *  3. Shapes test: rectangles, lines, and circles
- *  4. Main test: displays cat.jpg (converted to src/cat.c with tools/image_to_st7735.py)
- *     and its Sobel edge-detected version (see Edge_Detection.c):
- *      - Press S1 (P1.1) to display the original image (LED1 off)
- *      - Press S2 (P1.4) to display the edge-detected image (LED1 on)
+ *  4. Main test: cycles through cat.jpg and pikachu.png (converted to src/cat.c and
+ *     src/pikachu.c with tools/image_to_st7735.py), and shows the Sobel edge-detected
+ *     version of the selected image (see Edge_Detection.c). The cat image is shown first.
+ *      - Press S1 (P1.1) to display the next original image (Cat -> Pikachu -> Cat -> ...)
+ *        with the label "Current: Original" (LED1 off)
+ *      - Press S2 (P1.4) to display the edge-detected version of the current image
+ *        with the label "Current: Edges" (LED1 on). The edges are computed each time,
+ *        so there is a short delay before the image is drawn.
+ *      - Press S2 (P1.4) again to display a screen with the name (white upper half)
+ *        and the favorite color (lower half) (LED1 on)
+ *      - Further S2 presses alternate between the two screens (Edges -> Name + Color -> Edges ...).
+ *        After S1 is pressed, the next S2 press always displays the edge-detected image.
+ *     The buttons only take effect when they are first pressed: holding a button down
+ *     does not repeat the action.
  *
  * The ST7735 uses the following SPI configuration:
  *  - SPI Mode 0
@@ -46,18 +56,25 @@
 #include "inc/EUSCI_A0_UART.h"
 #include "inc/ST7735.h"
 #include "inc/cat.h"
+#include "inc/pikachu.h"
 #include "inc/Edge_Detection.h"
 
-// Values returned by Get_Buttons_Status() (the buttons are active low)
-#define S1_PRESSED          0x10    // P1.1 pressed, P1.4 not pressed
-#define S2_PRESSED          0x02    // P1.1 not pressed, P1.4 pressed
+// Bits of the value returned by Get_Buttons_Status() (the buttons are active low,
+// so a bit is 0 while its button is pressed)
+#define S1_MASK             0x02    // P1.1
+#define S2_MASK             0x10    // P1.4
 
-// Image currently shown on the LCD
-#define SHOWING_ORIGINAL    0
-#define SHOWING_EDGES       1
+// Screen displayed the next time S2 is pressed
+#define NEXT_S2_EDGES           0
+#define NEXT_S2_NAME_AND_COLOR  1
 
-// Edge-detected version of the cat image (128 x 142 x 2 bytes = 36 KB of RAM)
-static uint16_t cat_edges[CAT_WIDTH * CAT_HEIGHT];
+// Images that S1 cycles through. All images must be CAT_WIDTH x CAT_HEIGHT pixels
+#define NUMBER_OF_IMAGES    2
+static const uint16_t *images[NUMBER_OF_IMAGES] = {cat, pikachu};
+
+// Edge-detected version of the currently selected image (128 x 142 x 2 bytes = 36 KB of RAM).
+// The SRAM can only hold one of these, so it is recomputed each time S2 shows the edges
+static uint16_t edge_image[CAT_WIDTH * CAT_HEIGHT];
 
 /**
  * @brief Displays a cat-sized image centered on a black screen, with a label at the top.
@@ -65,7 +82,7 @@ static uint16_t cat_edges[CAT_WIDTH * CAT_HEIGHT];
  * The image arrays use the same format as Valvano's BmpConvert16.exe (16-bit BGR565,
  * rows stored bottom to top). ST7735_DrawBitmap() takes the BOTTOM-left corner of the image.
  *
- * @param image - Pointer to a CAT_WIDTH x CAT_HEIGHT image (cat or cat_edges)
+ * @param image - Pointer to a CAT_WIDTH x CAT_HEIGHT image (an entry of images[] or edge_image)
  * @param label - Text shown above the image (at most 21 characters)
  *
  * @return None
@@ -195,6 +212,57 @@ void Shapes_Test()
     Clock_Delay1ms(3000);
 }
 
+/**
+ * @brief Displays a name in the upper half of the LCD and a favorite color in the lower half.
+ *
+ * The upper half (rows 0 to 79) is filled with white, and the first and last name are written
+ * on it in black using size 2 characters (12 x 16 pixels each, so each name can have at most
+ * 10 characters). The lower half (rows 80 to 159) is filled with the favorite color (purple).
+ *
+ * @param None
+ *
+ * @return None
+ */
+void Display_Name_And_Color()
+{
+    char first_name[] = "Jamal";
+    char last_name[] = "Bhola";
+
+    // ST7735_Color565(red, green, blue): each value is from 0 to 255
+    uint16_t favorite_color = ST7735_Color565(128, 0, 255);     // Purple
+
+    // Upper half (rows 0 to 79): white background
+    ST7735_FillRect(0, 0, ST7735_TFTWIDTH, ST7735_TFTHEIGHT / 2, ST7735_WHITE);
+
+    // Write the first and last name in black, one character at a time
+    for (int i = 0; first_name[i] != '\0'; i++)
+    {
+        ST7735_DrawCharS(4 + (i * 12), 20, first_name[i], ST7735_BLACK, ST7735_WHITE, 2);
+    }
+
+    for (int i = 0; last_name[i] != '\0'; i++)
+    {
+        ST7735_DrawCharS(4 + (i * 12), 44, last_name[i], ST7735_BLACK, ST7735_WHITE, 2);
+    }
+
+    // Lower half (rows 80 to 159): favorite color
+    ST7735_FillRect(0, ST7735_TFTHEIGHT / 2, ST7735_TFTWIDTH, ST7735_TFTHEIGHT / 2, favorite_color);
+}
+
+/**
+ * @brief Main entry point: runs the LCD tests, then handles the image viewer with S1 and S2.
+ *
+ * After the character, graphics, and shapes tests, the cat image is displayed. In the main loop:
+ *  - S1 selects the next image in images[] (wrapping back to the first one) and displays it
+ *    (LED1 off). The next S2 press will display the edges.
+ *  - S2 alternates between the edge-detected version of the selected image, computed into
+ *    edge_image with Edge_Detection_Sobel(), and the name and favorite color screen (LED1 on).
+ * A button only takes effect on the loop iteration where it changes from released to pressed.
+ *
+ * @param None
+ *
+ * @return None (never returns)
+ */
 int main(void)
 {
     // Ensure that interrupts are disabled during initialization
@@ -230,39 +298,62 @@ int main(void)
     printf("Shapes test\n");
     Shapes_Test();
 
-    // Main test: Compute the edge-detected image once, and then switch between the
-    // original and the edge-detected image with the push buttons
-    printf("Applying Sobel edge detection\n");
-    Edge_Detection_Sobel(cat, cat_edges, CAT_WIDTH, CAT_HEIGHT);
+    // Main test: S1 cycles through the original images, and S2 alternates between the
+    // edge-detected version of the selected image and the name and favorite color screen
+    uint8_t image_index = 0;
+    uint8_t next_s2_screen = NEXT_S2_EDGES;
 
-    printf("Displaying original image (S1: original, S2: edges)\n");
-    Display_Cat_Image(cat, "Current: Original");
+    printf("Displaying original image %d (S1: next image, S2: edges / name and color)\n", image_index);
+    Display_Cat_Image(images[image_index], "Current: Original");
     LED1_Output(0);
 
-    uint8_t showing = SHOWING_ORIGINAL;
+    // Buttons held down in the previous iteration (bit set = pressed). Starting with
+    // no buttons pressed means a button that is already held down counts as a new press
+    uint8_t previous_pressed = 0;
 
     while(1)
     {
-        uint8_t button_status = Get_Buttons_Status();
+        // Invert the active-low inputs so that a bit is set while its button is pressed,
+        // then keep only the buttons that were not already pressed in the previous iteration
+        uint8_t pressed = (~Get_Buttons_Status()) & (S1_MASK | S2_MASK);
+        uint8_t newly_pressed = pressed & ~previous_pressed;
+        previous_pressed = pressed;
 
-        // If S1 on the MSP432 LaunchPad is pressed,
-        // display the original image and only redraw if it is not already shown on the LCD
-        if ((button_status == S1_PRESSED) && (showing != SHOWING_ORIGINAL))
+        // If S1 on the MSP432 LaunchPad was just pressed,
+        // select the next image (wrapping back to the first one) and display it
+        if (newly_pressed & S1_MASK)
         {
-            printf("Displaying original image\n");
-            Display_Cat_Image(cat, "Current: Original");
+            image_index = (image_index + 1) % NUMBER_OF_IMAGES;
+
+            printf("Displaying original image %d\n", image_index);
+            Display_Cat_Image(images[image_index], "Current: Original");
             LED1_Output(0);
-            showing = SHOWING_ORIGINAL;
+
+            // The next S2 press always starts with the edges of the new image
+            next_s2_screen = NEXT_S2_EDGES;
         }
 
-        // If S2 on the MSP432 LaunchPad is pressed,
-        // display the filtered image (edge detection)
-        else if ((button_status == S2_PRESSED) && (showing != SHOWING_EDGES))
+        // If S2 on the MSP432 LaunchPad was just pressed,
+        // display the edge-detected image or the name and favorite color screen
+        else if (newly_pressed & S2_MASK)
         {
-            printf("Displaying edge-detected image\n");
-            Display_Cat_Image(cat_edges, "Current: Edges");
+            if (next_s2_screen == NEXT_S2_EDGES)
+            {
+                printf("Applying Sobel edge detection to image %d\n", image_index);
+                Edge_Detection_Sobel(images[image_index], edge_image, CAT_WIDTH, CAT_HEIGHT);
+
+                printf("Displaying edge-detected image\n");
+                Display_Cat_Image(edge_image, "Current: Edges");
+                next_s2_screen = NEXT_S2_NAME_AND_COLOR;
+            }
+            else
+            {
+                printf("Displaying name and favorite color\n");
+                Display_Name_And_Color();
+                next_s2_screen = NEXT_S2_EDGES;
+            }
+
             LED1_Output(1);
-            showing = SHOWING_EDGES;
         }
 
         Clock_Delay1ms(10);
